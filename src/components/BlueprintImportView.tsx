@@ -15,6 +15,7 @@ import {
   Info,
   Layers,
   Link2,
+  Loader2,
   MousePointer2,
   Plus,
   RefreshCw,
@@ -83,6 +84,13 @@ import type {
   UnitSystem,
 } from '../types/studio';
 import {
+  computeAutoCalibration,
+  computeManualTwoPointCalibration,
+  evaluateCalibrationConsistency,
+  formatScaleFactorLabel,
+  unitToMeters,
+} from '../engine/blueprintCalibration';
+import {
   buildDigitalPlanMap,
   buildScanReport,
   compareAndCorrectBlueprintScan,
@@ -97,6 +105,7 @@ import {
   type AutoScanStage,
 } from './AutoPlanScanPanels';
 import { BlueprintPreview3D } from './BlueprintPreview3D';
+import { CalibrationPanel } from './CalibrationPanel';
 
 interface BlueprintDraftItem {
   id: string;
@@ -186,13 +195,17 @@ export function BlueprintImportView({
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const cancelRef = useRef(false);
+  const scanRequestIdRef = useRef(0);
+  const scanAbortRef = useRef<AbortController | null>(null);
   const draggingEndRef = useRef<{ wallId: string; end: 1 | 2 } | null>(null);
+  const draggingCalibIdxRef = useRef<0 | 1 | null>(null);
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [items, setItems] = useState<BlueprintDraftItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [scanFallbackReady, setScanFallbackReady] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
   const [autoScanStage, setAutoScanStage] = useState<AutoScanStage>('idle');
   const [autoScanDetail, setAutoScanDetail] = useState<string>('');
   const [progress, setProgress] = useState<{ label: string; pct: number } | null>(null);
@@ -209,6 +222,7 @@ export function BlueprintImportView({
   const [coveragePct, setCoveragePct] = useState<number | null>(null);
   const [highlightedIssue, setHighlightedIssue] = useState<{ x: number; y: number } | null>(null);
   const [reviewConfirmed, setReviewConfirmed] = useState(false);
+  const [scaleWarningAccepted, setScaleWarningAccepted] = useState(false);
 
   const [showWalls, setShowWalls] = useState(true);
   const [showOpenings, setShowOpenings] = useState(true);
@@ -545,7 +559,16 @@ export function BlueprintImportView({
   async function runAutoPlanScan(targetItem?: BlueprintDraftItem) {
     const item = targetItem || activeItem;
     if (!item) return;
+
+    // Cancel any previous in-flight AI scan so Retry AI Scan always runs cleanly without races
+    scanAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    scanAbortRef.current = abortCtrl;
+    const reqId = ++scanRequestIdRef.current;
+    const isStale = () => cancelRef.current || reqId !== scanRequestIdRef.current || abortCtrl.signal.aborted;
+
     cancelRef.current = false;
+    setIsScanning(true);
     setErrorMsg(null);
     setScanFallbackReady(false);
     setAutoScanStage('scan');
@@ -557,25 +580,27 @@ export function BlueprintImportView({
 
     try {
       const img = await loadDataUrlImage(item.originalDataUrl);
-      if (cancelRef.current) {
-        setAutoScanStage('idle');
-        return;
-      }
+      if (isStale()) return;
       setActiveImg(img);
 
       // Prepare a crisp normalized canvas (<= 1600px) so pixel comparison & API payload share exact coordinate space
-      const finalCanvas = renderEditedBlueprintCanvas(img, item.edit, 1500);
+      const finalCanvas = renderEditedBlueprintCanvas(img, item.edit, 1600);
       const ctx = finalCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) throw new Error('canvas_unavailable');
       const imgData = ctx.getImageData(0, 0, finalCanvas.width, finalCanvas.height);
 
-      // Encode as JPEG for fast, sharp vision upload (falls back cleanly under 10MB)
-      const uploadDataUrl = finalCanvas.toDataURL('image/jpeg', 0.9);
-      const uploadBase64 = uploadDataUrl.replace(/^data:image\/jpeg;base64,/, '');
+      // Encode as high-clarity JPEG; fall back to 0.8 if large so upload stays under server limit
+      let uploadDataUrl = finalCanvas.toDataURL('image/jpeg', 0.92);
+      let uploadBase64 = uploadDataUrl.replace(/^data:image\/jpeg;base64,/, '');
+      if (uploadBase64.length > 8 * 1024 * 1024) {
+        uploadDataUrl = finalCanvas.toDataURL('image/jpeg', 0.8);
+        uploadBase64 = uploadDataUrl.replace(/^data:image\/jpeg;base64,/, '');
+      }
 
       const response = await fetch('/api/blueprint/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: abortCtrl.signal,
         body: JSON.stringify({
           imageBase64: uploadBase64,
           mimeType: 'image/jpeg',
@@ -591,6 +616,8 @@ export function BlueprintImportView({
         code?: string;
       };
 
+      if (isStale()) return;
+
       if (!response.ok || !payload.scan) {
         setAutoScanStage('idle');
         setScanFallbackReady(true);
@@ -604,11 +631,6 @@ export function BlueprintImportView({
         return;
       }
 
-      if (cancelRef.current) {
-        setAutoScanStage('idle');
-        return;
-      }
-
       // Stage 2: Build Digital Map from real vision geometry
       setAutoScanStage('digital_map');
       setAutoScanDetail(
@@ -617,6 +639,7 @@ export function BlueprintImportView({
           : 'Stage 2/6: Creating structured Digital Plan Map with coordinates & relationships...',
       );
       await new Promise((r) => window.setTimeout(r, 120));
+      if (isStale()) return;
 
       const { analysis: rawAnalysis, calibration: nextCalib } = convertAIScanToAnalysis(
         payload.scan,
@@ -630,6 +653,18 @@ export function BlueprintImportView({
         rawAnalysis.dimensions = item.dimensions;
       }
 
+      if (rawAnalysis.walls.length === 0) {
+        setAutoScanStage('idle');
+        setScanFallbackReady(true);
+        setStep(2);
+        setErrorMsg(
+          language === 'ar'
+            ? 'لم يتم اكتشاف جدران واضحة في المخطط. حسّن التباين أو القص ثم اضغط «إعادة الفحص الذكي» أو استخدم التحليل المحلي.'
+            : 'No clear walls were detected in the blueprint. Adjust crop/contrast and click Retry AI Scan, or use Local Offline Pixel Scan.',
+        );
+        return;
+      }
+
       // Stage 3: Prepare Automatic 3D Build (slab + ceiling enabled by default so full building appears)
       setAutoScanStage('build_3d');
       setAutoScanDetail(
@@ -638,6 +673,7 @@ export function BlueprintImportView({
           : 'Stage 3/6: Constructing 3D walls, doors, windows, floor slab & ceiling...',
       );
       await new Promise((r) => window.setTimeout(r, 120));
+      if (isStale()) return;
 
       // Stage 4: Smart Comparison & Automatic High-Confidence Corrections
       setAutoScanStage('compare');
@@ -647,6 +683,7 @@ export function BlueprintImportView({
           : 'Stage 4/6: Comparing model vs. original blueprint & auto-correcting alignments...',
       );
       await new Promise((r) => window.setTimeout(r, 120));
+      if (isStale()) return;
 
       const { analysis: correctedAnalysis, comparison } = compareAndCorrectBlueprintScan(
         rawAnalysis,
@@ -666,6 +703,7 @@ export function BlueprintImportView({
           : 'Stage 5/6: Generating inspection report & uncertain items list...',
       );
       await new Promise((r) => window.setTimeout(r, 100));
+      if (isStale()) return;
 
       const scanReport = buildScanReport(correctedAnalysis, digitalMap, comparison, nextCalib);
       const finalAnalysis: BlueprintAnalysisResult = {
@@ -699,16 +737,23 @@ export function BlueprintImportView({
           : `Auto reconstruction complete! Found ${scanReport.totalRooms} rooms & ${scanReport.totalWalls} walls (${scanReport.matchPct}% match).`,
       );
       setStep(3);
-      window.setTimeout(() => setAutoScanStage('idle'), 3500);
-    } catch {
+      window.setTimeout(() => {
+        if (reqId === scanRequestIdRef.current) setAutoScanStage('idle');
+      }, 3500);
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || reqId !== scanRequestIdRef.current) return;
       setAutoScanStage('idle');
       setScanFallbackReady(true);
       setStep(2);
       setErrorMsg(
         language === 'ar'
-          ? 'تعذّر الاتصال بخدمة الفحص الذكي. يمكنك تشغيل التحليل المحلي للبكسل فوراً أو المحاولة مجدداً.'
-          : 'Unable to reach the Vision Scan service. You can retry or run Local Offline Pixel Scan.',
+          ? 'تعذّر الاتصال بخدمة الفحص الذكي (تحقق من الاتصال بالإنترنت أو إعدادات الخادم). يمكنك إعادة المحاولة أو تشغيل التحليل المحلي للبكسل.'
+          : 'Unable to reach the Vision Scan service. Please check your connection, click Retry AI Scan, or run Local Offline Pixel Scan.',
       );
+    } finally {
+      if (reqId === scanRequestIdRef.current) {
+        setIsScanning(false);
+      }
     }
   }
 
@@ -750,15 +795,10 @@ export function BlueprintImportView({
       });
       rawResult.scanMethod = 'local_pixel';
 
-      const defaultScale = 12 / Math.max(120, rawResult.boundsPx.width);
-      const nextCalib: BlueprintScaleCalibration = existingCalib?.calibrated
-        ? existingCalib
-        : {
-            calibrated: false,
-            metersPerPixel: Math.round(defaultScale * 10000) / 10000,
-            unit: calibUnit,
-            overrideAccepted: false,
-          };
+      const nextCalib: BlueprintScaleCalibration =
+        existingCalib?.mode === 'manual_two_point' && existingCalib.calibrated
+          ? existingCalib
+          : computeAutoCalibration(rawResult, calibUnit, language);
 
       const { analysis: corrected, comparison } = compareAndCorrectBlueprintScan(
         rawResult,
@@ -956,9 +996,25 @@ export function BlueprintImportView({
   }
 
   function handleSvgPointerMove(e: React.PointerEvent<SVGSVGElement>) {
-    if (!draggingEndRef.current || !activeAnalysis) return;
+    if (!activeAnalysis) return;
     const pt = getSvgPoint(e);
     if (!pt) return;
+
+    // Smooth dragging of calibration P1/P2 handles with light ortho snapping
+    if (draggingCalibIdxRef.current !== null && calibPoints.length === 2) {
+      const idx = draggingCalibIdxRef.current;
+      const other = calibPoints[idx === 0 ? 1 : 0];
+      let nx = pt.x;
+      let ny = pt.y;
+      if (Math.abs(pt.y - other.y) < 10 && Math.abs(pt.x - other.x) > 15) ny = other.y;
+      else if (Math.abs(pt.x - other.x) < 10 && Math.abs(pt.y - other.y) > 15) nx = other.x;
+      setCalibPoints((prev) =>
+        idx === 0 ? [{ x: nx, y: ny }, prev[1]] : [prev[0], { x: nx, y: ny }],
+      );
+      return;
+    }
+
+    if (!draggingEndRef.current) return;
     const { wallId, end } = draggingEndRef.current;
 
     updateActiveAnalysis((prev) => ({
@@ -985,34 +1041,114 @@ export function BlueprintImportView({
   }
 
   function handleSvgPointerUp() {
+    if (draggingCalibIdxRef.current !== null) {
+      draggingCalibIdxRef.current = null;
+    }
     if (draggingEndRef.current) {
       draggingEndRef.current = null;
     }
   }
 
-  function handleApplyCalibration() {
-    if (!activeItem || calibPoints.length !== 2) return;
-    const distPx = Math.hypot(
-      calibPoints[1].x - calibPoints[0].x,
-      calibPoints[1].y - calibPoints[0].y,
-    );
-    const val = parseFloat(calibRealDist);
-    if (!Number.isFinite(val) || val <= 0 || distPx < 8) return;
-    const distMeters = val * unitToMetersFactor(calibUnit);
-    const mpp = Math.max(0.0005, distMeters / distPx);
-    updateItem(activeItem.id, {
-      calibration: {
-        calibrated: true,
-        metersPerPixel: mpp,
-        unit: calibUnit,
-        p1: calibPoints[0],
-        p2: calibPoints[1],
-        realDistance: val,
-        overrideAccepted: false,
+  function syncCalibrationIntoItem(
+    item: BlueprintDraftItem,
+    nextCalib: BlueprintScaleCalibration,
+  ) {
+    if (!item.analysis) {
+      updateItem(item.id, { calibration: nextCalib });
+      return;
+    }
+    const digitalMap = buildDigitalPlanMap(item.analysis, nextCalib);
+    const comparison = item.analysis.comparison || {
+      overallMatchPct: nextCalib.accuracyPct ?? 85,
+      inkCoveragePct: coveragePct ?? 75,
+      boundaryMatchPct: 90,
+      wallAlignmentPct: 95,
+      openingMatchPct: 90,
+      roomDimMatchPct: nextCalib.accuracyPct ?? 90,
+      autoCorrections: [],
+      items: [],
+    };
+    const scanReport = buildScanReport(item.analysis, digitalMap, comparison, nextCalib);
+    updateItem(item.id, {
+      calibration: nextCalib,
+      analysis: {
+        ...item.analysis,
+        digitalMap,
+        scanReport,
       },
     });
-    setCalibPoints([]);
+    setScaleWarningAccepted(false);
+  }
+
+  function handleStartManualCalibration() {
+    setTool('calibrate');
+    setFirstPoint(null);
+    if (activeCalib.p1 && activeCalib.p2) {
+      setCalibPoints([activeCalib.p1, activeCalib.p2]);
+      if (activeCalib.realDistance && activeCalib.realDistance > 0) {
+        setCalibRealDist(String(activeCalib.realDistance));
+      } else {
+        const px = Math.hypot(
+          activeCalib.p2.x - activeCalib.p1.x,
+          activeCalib.p2.y - activeCalib.p1.y,
+        );
+        const est = (px * activeCalib.metersPerPixel) / unitToMeters(activeCalib.unit);
+        setCalibRealDist(String(Math.round(est * 100) / 100));
+      }
+      setCalibUnit(activeCalib.unit);
+    } else {
+      setCalibPoints([]);
+    }
+  }
+
+  function handleApplyCalibration() {
+    if (!activeItem || !activeAnalysis || calibPoints.length !== 2) return;
+    const val = parseFloat(calibRealDist);
+    const nextCalib = computeManualTwoPointCalibration(
+      calibPoints[0],
+      calibPoints[1],
+      val,
+      calibUnit,
+      activeAnalysis,
+      language,
+    );
+    if (!nextCalib) return;
+    syncCalibrationIntoItem(activeItem, nextCalib);
+    setCalibPoints([nextCalib.p1!, nextCalib.p2!]);
     setTool('inspect');
+  }
+
+  function handleRunAutoCalibrate() {
+    if (!activeItem || !activeAnalysis) return;
+    const nextCalib = computeAutoCalibration(activeAnalysis, calibUnit, language);
+    syncCalibrationIntoItem(activeItem, nextCalib);
+    if (nextCalib.p1 && nextCalib.p2) {
+      setCalibPoints([nextCalib.p1, nextCalib.p2]);
+    } else {
+      setCalibPoints([]);
+    }
+    setTool(nextCalib.calibrated ? 'inspect' : 'calibrate');
+  }
+
+  function handleResetCalibration() {
+    if (!activeItem || !activeAnalysis) return;
+    const defaultScale = 12 / Math.max(120, activeAnalysis.boundsPx.width);
+    const resetCalib: BlueprintScaleCalibration = {
+      calibrated: false,
+      metersPerPixel: Math.round(defaultScale * 10000) / 10000,
+      unit: calibUnit,
+      overrideAccepted: false,
+      mode: 'approximate',
+      accuracyPct: 0,
+      distortionPct: 0,
+      distortionWarning: false,
+      verifiedDimensions: [],
+      consistencyWarnings: [],
+      updatedAt: new Date().toISOString(),
+    };
+    syncCalibrationIntoItem(activeItem, resetCalib);
+    setCalibPoints([]);
+    setTool('calibrate');
   }
 
   function handleAutoJoinCorners() {
@@ -1074,6 +1210,11 @@ export function BlueprintImportView({
   function handleConvertTo3D() {
     if (!activeItem || !activeAnalysis || !reviewConfirmed) return;
     if (blockingScaleError) return;
+    if (validationIssues.some((i) => i.severity === 'error')) return;
+    const hasScaleWarnings =
+      Boolean(activeCalib.distortionWarning) ||
+      (activeCalib.consistencyWarnings?.length ?? 0) > 0;
+    if (hasScaleWarnings && !scaleWarningAccepted) return;
 
     const readyItems = items.filter((it) => it.analysis && it.analysis.walls.length > 0);
     if (readyItems.length === 0) return;
@@ -1308,6 +1449,8 @@ export function BlueprintImportView({
           detail={autoScanDetail}
           onCancel={() => {
             cancelRef.current = true;
+            scanAbortRef.current?.abort();
+            setIsScanning(false);
             setAutoScanStage('idle');
           }}
         />
@@ -1343,19 +1486,23 @@ export function BlueprintImportView({
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span className="flex-1 min-w-[200px]">{errorMsg}</span>
             {scanFallbackReady && activeItem && (
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  disabled={isScanning}
+                  data-testid="retry-ai-scan-btn"
                   onClick={() => void runAutoPlanScan(activeItem)}
-                  className="min-h-7 px-2.5 rounded bg-blue-600 text-white font-semibold"
+                  className="min-h-7 px-2.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5"
                 >
-                  {language === 'ar' ? 'إعادة الفحص الذكي' : 'Retry AI Scan'}
+                  {isScanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  <span>{language === 'ar' ? 'إعادة الفحص الذكي' : 'Retry AI Scan'}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isScanning}
                   data-testid="run-local-fallback-btn"
                   onClick={() => void runAnalysis()}
-                  className="min-h-7 px-2.5 rounded border border-slate-400 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-semibold"
+                  className="min-h-7 px-2.5 rounded border border-slate-400 bg-white dark:bg-slate-900 disabled:opacity-50 text-slate-800 dark:text-slate-100 font-semibold"
                 >
                   {bp.localScanFallbackBtn}
                 </button>
@@ -1707,19 +1854,21 @@ export function BlueprintImportView({
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
                 <button
                   type="button"
+                  disabled={isScanning}
                   onClick={() => void runAutoPlanScan(activeItem)}
                   data-testid="blueprint-auto-ai-scan-btn"
-                  className="w-full min-h-11 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                  className="w-full min-h-11 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
-                  <Sparkles className="w-4 h-4 shrink-0" />
-                  <span>{bp.autoScanBtn}</span>
-                  <ChevronRight className="w-4 h-4 shrink-0 rtl:rotate-180" />
+                  {isScanning ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Sparkles className="w-4 h-4 shrink-0" />}
+                  <span>{isScanning ? (language === 'ar' ? 'جاري الفحص الذكي...' : 'Scanning...') : bp.autoScanBtn}</span>
+                  {!isScanning && <ChevronRight className="w-4 h-4 shrink-0 rtl:rotate-180" />}
                 </button>
                 <button
                   type="button"
+                  disabled={isScanning}
                   onClick={() => void runAnalysis()}
                   data-testid="blueprint-analyze-btn"
-                  className="w-full min-h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                  className="w-full min-h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-800 dark:text-slate-100 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
                 >
                   <Wand2 className="w-3.5 h-3.5 shrink-0" />
                   <span>{bp.localScanFallbackBtn}</span>
@@ -1865,9 +2014,12 @@ export function BlueprintImportView({
                         type="button"
                         data-testid={`tool-${id}-btn`}
                         onClick={() => {
-                          setTool(id);
-                          setFirstPoint(null);
-                          if (id !== 'calibrate') setCalibPoints([]);
+                          if (id === 'calibrate') {
+                            handleStartManualCalibration();
+                          } else {
+                            setTool(id);
+                            setFirstPoint(null);
+                          }
                         }}
                         className={`min-h-8 px-2.5 rounded-md font-medium flex items-center gap-1 whitespace-nowrap ${
                           tool === id
@@ -1912,47 +2064,111 @@ export function BlueprintImportView({
                   </div>
                 </div>
 
-                {/* Contextual Calibration Bar */}
-                {tool === 'calibrate' && (
-                  <div className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-blue-900 dark:text-blue-200 font-medium">
-                      {bp.calibrateHint} ({calibPoints.length}/2)
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {calibPoints.length === 2 && (
-                        <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">{Math.round(calibDistPx)}px =</span>
+                {/* Contextual Calibration Bar with Live Scale Preview & Accuracy */}
+                {tool === 'calibrate' && (() => {
+                  const previewDistVal = parseFloat(calibRealDist);
+                  const previewMpp =
+                    calibPoints.length === 2 && Number.isFinite(previewDistVal) && previewDistVal > 0 && calibDistPx >= 8
+                      ? (previewDistVal * unitToMeters(calibUnit)) / calibDistPx
+                      : null;
+                  const previewEval =
+                    previewMpp && activeAnalysis
+                      ? evaluateCalibrationConsistency(previewMpp, activeAnalysis, language)
+                      : null;
+
+                  return (
+                    <div className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 p-3 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-blue-900 dark:text-blue-200 font-medium">
+                          {calibPoints.length === 2
+                            ? language === 'ar'
+                              ? 'اسحب النقطتين (1 أو 2) لتعديل خط المعايرة، ثم أدخل المسافة الحقيقية واضغط تطبيق.'
+                              : 'Drag points (1 or 2) to fine-tune the line, enter the real distance, then click Apply.'
+                            : `${bp.calibrateHint} (${calibPoints.length}/2)`}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {calibPoints.length === 2 && (
+                            <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">{Math.round(calibDistPx)}px =</span>
+                          )}
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={calibRealDist}
+                            onChange={(e) => setCalibRealDist(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && calibPoints.length === 2) handleApplyCalibration();
+                            }}
+                            data-testid="calib-distance-input"
+                            className="w-20 min-h-8 px-2 rounded border border-blue-400 bg-white dark:bg-slate-900 font-mono tabular-nums text-center"
+                          />
+                          <select
+                            value={calibUnit}
+                            onChange={(e) => setCalibUnit(e.target.value as BlueprintScaleUnit)}
+                            className="min-h-8 px-2 rounded border border-blue-400 bg-white dark:bg-slate-900 font-mono"
+                          >
+                            <option value="mm">mm</option>
+                            <option value="cm">cm</option>
+                            <option value="m">m</option>
+                            <option value="ft">ft</option>
+                          </select>
+                          <button
+                            type="button"
+                            disabled={calibPoints.length !== 2}
+                            onClick={handleApplyCalibration}
+                            data-testid="calib-apply-btn"
+                            className="min-h-8 px-3 rounded bg-blue-600 disabled:opacity-45 text-white font-semibold"
+                          >
+                            {bp.applyScale}
+                          </button>
+                          {calibPoints.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setCalibPoints([])}
+                              className="min-h-8 px-2 rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium"
+                            >
+                              {language === 'ar' ? 'مسح' : 'Clear'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {previewMpp && previewEval && (
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] pt-1.5 border-t border-blue-200/80 dark:border-blue-800/70">
+                          <span className="font-mono font-semibold text-blue-900 dark:text-blue-200">
+                            {formatScaleFactorLabel(previewMpp, calibUnit)}
+                          </span>
+                          {previewEval.verifiedDimensions.length > 0 && (
+                            <span
+                              className={`font-semibold ${
+                                previewEval.accuracyPct >= 85
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                              }`}
+                            >
+                              {language === 'ar' ? `الدقة: ${previewEval.accuracyPct}%` : `Accuracy: ${previewEval.accuracyPct}%`}
+                            </span>
+                          )}
+                          <span
+                            className={`font-semibold ${
+                              previewEval.distortionWarning
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {language === 'ar' ? `التشوّه: ${previewEval.distortionPct}%` : `Distortion: ${previewEval.distortionPct}%`}
+                          </span>
+                          {previewEval.warnings[0] && (
+                            <span className="text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              {previewEval.warnings[0]}
+                            </span>
+                          )}
+                        </div>
                       )}
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0.01"
-                        value={calibRealDist}
-                        onChange={(e) => setCalibRealDist(e.target.value)}
-                        data-testid="calib-distance-input"
-                        className="w-20 min-h-8 px-2 rounded border border-blue-400 bg-white dark:bg-slate-900 font-mono tabular-nums text-center"
-                      />
-                      <select
-                        value={calibUnit}
-                        onChange={(e) => setCalibUnit(e.target.value as BlueprintScaleUnit)}
-                        className="min-h-8 px-2 rounded border border-blue-400 bg-white dark:bg-slate-900 font-mono"
-                      >
-                        <option value="mm">mm</option>
-                        <option value="cm">cm</option>
-                        <option value="m">m</option>
-                        <option value="ft">ft</option>
-                      </select>
-                      <button
-                        type="button"
-                        disabled={calibPoints.length !== 2}
-                        onClick={handleApplyCalibration}
-                        data-testid="calib-apply-btn"
-                        className="min-h-8 px-3 rounded bg-blue-600 disabled:opacity-45 text-white font-semibold"
-                      >
-                        {bp.applyScale}
-                      </button>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Selected Feature Precision Editor */}
                 {selectedFeature && tool === 'inspect' && (
@@ -2496,13 +2712,107 @@ export function BlueprintImportView({
                         />
                       )}
 
-                      {/* Calibration Line & Points */}
-                      {calibPoints.length === 2 && (
-                        <line x1={calibPoints[0].x} y1={calibPoints[0].y} x2={calibPoints[1].x} y2={calibPoints[1].y} stroke="#2563EB" strokeWidth={4} strokeDasharray="8 6" />
+                      {/* Saved Calibration Reference Line (visible even outside calibrate tool) */}
+                      {tool !== 'calibrate' && activeCalib.p1 && activeCalib.p2 && (
+                        <g className="pointer-events-none" opacity={0.78}>
+                          <line
+                            x1={activeCalib.p1.x}
+                            y1={activeCalib.p1.y}
+                            x2={activeCalib.p2.x}
+                            y2={activeCalib.p2.y}
+                            stroke={activeCalib.distortionWarning ? '#DC2626' : '#2563EB'}
+                            strokeWidth={3}
+                            strokeDasharray="10 6"
+                          />
+                          <circle cx={activeCalib.p1.x} cy={activeCalib.p1.y} r={7} fill="#2563EB" stroke="#FFFFFF" strokeWidth={2} />
+                          <circle cx={activeCalib.p2.x} cy={activeCalib.p2.y} r={7} fill="#2563EB" stroke="#FFFFFF" strokeWidth={2} />
+                          <rect
+                            x={(activeCalib.p1.x + activeCalib.p2.x) / 2 - 44}
+                            y={(activeCalib.p1.y + activeCalib.p2.y) / 2 - 14}
+                            width={88}
+                            height={22}
+                            rx={5}
+                            fill="#0F172A"
+                            fillOpacity={0.85}
+                          />
+                          <text
+                            x={(activeCalib.p1.x + activeCalib.p2.x) / 2}
+                            y={(activeCalib.p1.y + activeCalib.p2.y) / 2 + 1}
+                            textAnchor="middle"
+                            fontSize={12}
+                            fontWeight="700"
+                            fill="#FFFFFF"
+                          >
+                            {activeCalib.realDistance
+                              ? `${activeCalib.realDistance} ${activeCalib.unit}`
+                              : formatDistanceInUnit(
+                                  Math.hypot(activeCalib.p2.x - activeCalib.p1.x, activeCalib.p2.y - activeCalib.p1.y) *
+                                    activeCalib.metersPerPixel,
+                                  activeCalib.unit,
+                                )}
+                          </text>
+                        </g>
                       )}
-                      {calibPoints.map((pt, i) => (
-                        <circle key={i} cx={pt.x} cy={pt.y} r={10} fill="#EF4444" stroke="#FFFFFF" strokeWidth={3} />
-                      ))}
+
+                      {/* Active Interactive Calibration Line & Draggable Handles (P1 / P2) */}
+                      {tool === 'calibrate' && calibPoints.length === 2 && (
+                        <g>
+                          <line
+                            x1={calibPoints[0].x}
+                            y1={calibPoints[0].y}
+                            x2={calibPoints[1].x}
+                            y2={calibPoints[1].y}
+                            stroke="#2563EB"
+                            strokeWidth={5}
+                            strokeDasharray="10 6"
+                          />
+                          <rect
+                            x={(calibPoints[0].x + calibPoints[1].x) / 2 - 58}
+                            y={(calibPoints[0].y + calibPoints[1].y) / 2 - 18}
+                            width={116}
+                            height={26}
+                            rx={6}
+                            fill="#1D4ED8"
+                            stroke="#FFFFFF"
+                            strokeWidth={2}
+                          />
+                          <text
+                            x={(calibPoints[0].x + calibPoints[1].x) / 2}
+                            y={(calibPoints[0].y + calibPoints[1].y) / 2}
+                            textAnchor="middle"
+                            fontSize={13}
+                            fontWeight="700"
+                            fill="#FFFFFF"
+                          >
+                            {`${Math.round(calibDistPx)}px → ${calibRealDist || '?'} ${calibUnit}`}
+                          </text>
+                        </g>
+                      )}
+                      {tool === 'calibrate' &&
+                        calibPoints.map((pt, i) => (
+                          <g
+                            key={i}
+                            className="cursor-grab active:cursor-grabbing"
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              draggingCalibIdxRef.current = i as 0 | 1;
+                            }}
+                          >
+                            <circle cx={pt.x} cy={pt.y} r={16} fill="#EF4444" fillOpacity={0.22} />
+                            <circle cx={pt.x} cy={pt.y} r={11} fill="#EF4444" stroke="#FFFFFF" strokeWidth={3} />
+                            <text
+                              x={pt.x}
+                              y={pt.y + 4}
+                              textAnchor="middle"
+                              fontSize={12}
+                              fontWeight="700"
+                              fill="#FFFFFF"
+                              className="pointer-events-none"
+                            >
+                              {i + 1}
+                            </text>
+                          </g>
+                        ))}
                     </svg>
                     </div>
                   )}
@@ -2762,6 +3072,21 @@ export function BlueprintImportView({
                   </div>
                 </div>
 
+                {/* Calibration Status, Accuracy, Distortion & Adjust Controls */}
+                <CalibrationPanel
+                  calibration={activeCalib}
+                  language={language}
+                  hasPrintedDimensions={
+                    activeAnalysis.dimensions.length > 0 ||
+                    Boolean(activeAnalysis.aiEstimatedBuildingWidthM || activeAnalysis.aiEstimatedBuildingDepthM) ||
+                    activeAnalysis.rooms.some((r) => r.printedWidthM || r.printedDepthM)
+                  }
+                  isCalibratingTool={tool === 'calibrate'}
+                  onStartManualEdit={handleStartManualCalibration}
+                  onRunAutoCalibrate={handleRunAutoCalibrate}
+                  onResetCalibration={handleResetCalibration}
+                />
+
                 {/* Phase 4: Smart Model vs Blueprint Comparison Card */}
                 {activeAnalysis.comparison && (
                   <BlueprintComparisonCard
@@ -2852,26 +3177,126 @@ export function BlueprintImportView({
                       className="w-full min-h-9 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                     />
                   )}
-                  <label className="flex items-start gap-2 cursor-pointer text-[11px] font-medium text-slate-700 dark:text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={reviewConfirmed}
-                      onChange={(e) => setReviewConfirmed(e.target.checked)}
-                      data-testid="blueprint-confirm-review-checkbox"
-                      className="w-4 h-4 mt-0.5 accent-blue-600 shrink-0"
-                    />
-                    <span>{bp.confirmReviewCheck}</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={handleConvertTo3D}
-                    disabled={activeAnalysis.walls.length === 0 || !reviewConfirmed || blockingScaleError}
-                    data-testid="blueprint-convert-btn"
-                    className="w-full min-h-12 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <Sparkles className="w-4 h-4 shrink-0" />
-                    <span>{activeItem.savedBlueprintId && convertTarget === 'current' ? bp.syncToProject : bp.convertBtn}</span>
-                  </button>
+                  {/* Pre-3D Verification Checklist */}
+                  {(() => {
+                    const hasWalls = activeAnalysis.walls.length > 0;
+                    const scaleOk = !blockingScaleError;
+                    const scaleWarnings = activeCalib.consistencyWarnings || [];
+                    const hasScaleWarnings = Boolean(activeCalib.distortionWarning) || scaleWarnings.length > 0;
+                    const pendingUncertain = (activeAnalysis.uncertainItems || []).filter(
+                      (u) => !u.dismissed && !u.confirmed,
+                    ).length;
+                    const errorIssues = validationIssues.filter((i) => i.severity === 'error').length;
+                    const canConvert =
+                      hasWalls &&
+                      scaleOk &&
+                      reviewConfirmed &&
+                      errorIssues === 0 &&
+                      (!hasScaleWarnings || scaleWarningAccepted);
+
+                    return (
+                      <>
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 p-2.5 space-y-1 text-[11px]">
+                          <p className="font-semibold text-slate-700 dark:text-slate-200">
+                            {language === 'ar' ? 'التحقق قبل التحويل إلى 3D:' : 'Pre-3D Verification:'}
+                          </p>
+                          <div className={`flex items-center gap-1.5 ${hasWalls ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+                            {hasWalls ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
+                            <span>
+                              {language === 'ar'
+                                ? hasWalls
+                                  ? `تم التحقق من ${activeAnalysis.walls.length} جدار و${activeAnalysis.rooms.length} غرف`
+                                  : 'لا توجد جدران مكتشفة بعد'
+                                : hasWalls
+                                  ? `${activeAnalysis.walls.length} walls & ${activeAnalysis.rooms.length} rooms detected`
+                                  : 'No walls detected yet'}
+                            </span>
+                          </div>
+                          <div className={`flex items-center gap-1.5 ${scaleOk && !hasScaleWarnings ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                            {scaleOk && !hasScaleWarnings ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+                            <span>
+                              {language === 'ar'
+                                ? scaleOk
+                                  ? `مقياس الرسم معتمد (${formatScaleFactorLabel(activeCalib.metersPerPixel, activeCalib.unit)})`
+                                  : 'يرجى معايرة مقياس الرسم بنقطتين قبل التحويل'
+                                : scaleOk
+                                  ? `Scale calibrated (${formatScaleFactorLabel(activeCalib.metersPerPixel, activeCalib.unit)})`
+                                  : 'Please calibrate scale with 2 points first'}
+                            </span>
+                          </div>
+                          {hasScaleWarnings && (
+                            <div className="rounded bg-amber-100/80 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 p-2 space-y-1 text-amber-900 dark:text-amber-200">
+                              <p className="font-semibold flex items-center gap-1">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                {language === 'ar'
+                                  ? 'تحذير: عدم تناسق أو تشوّه في الأبعاد'
+                                  : 'Warning: Inconsistent or distorted dimensions'}
+                              </p>
+                              <p className="text-[10px]">{scaleWarnings[0]}</p>
+                            </div>
+                          )}
+                          {pendingUncertain > 0 && (
+                            <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                {language === 'ar'
+                                  ? `${pendingUncertain} عنصر غير مؤكد بانتظار المراجعة في تقرير الفحص`
+                                  : `${pendingUncertain} uncertain item(s) pending confirmation in scan report`}
+                              </span>
+                            </div>
+                          )}
+                          {errorIssues > 0 && (
+                            <div className="flex items-center gap-1.5 text-red-600 dark:text-red-400">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                {language === 'ar'
+                                  ? `يوجد ${errorIssues} خطأ هندسي يجب إصلاحه قبل التحويل`
+                                  : `${errorIssues} validation error(s) must be resolved first`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {hasScaleWarnings && (
+                          <label className="flex items-start gap-2 cursor-pointer text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                            <input
+                              type="checkbox"
+                              checked={scaleWarningAccepted}
+                              onChange={(e) => setScaleWarningAccepted(e.target.checked)}
+                              data-testid="blueprint-accept-scale-warning-checkbox"
+                              className="w-4 h-4 mt-0.5 accent-amber-600 shrink-0"
+                            />
+                            <span>
+                              {language === 'ar'
+                                ? 'أؤكد مراجعة تحذير تناسق الأبعاد وأرغب بالمتابعة إلى 3D.'
+                                : 'I acknowledge the dimension warning and want to continue to 3D.'}
+                            </span>
+                          </label>
+                        )}
+
+                        <label className="flex items-start gap-2 cursor-pointer text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={reviewConfirmed}
+                            onChange={(e) => setReviewConfirmed(e.target.checked)}
+                            data-testid="blueprint-confirm-review-checkbox"
+                            className="w-4 h-4 mt-0.5 accent-blue-600 shrink-0"
+                          />
+                          <span>{bp.confirmReviewCheck}</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleConvertTo3D}
+                          disabled={!canConvert}
+                          data-testid="blueprint-convert-btn"
+                          className="w-full min-h-12 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <Sparkles className="w-4 h-4 shrink-0" />
+                          <span>{activeItem.savedBlueprintId && convertTarget === 'current' ? bp.syncToProject : bp.convertBtn}</span>
+                        </button>
+                      </>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => setStep(2)}

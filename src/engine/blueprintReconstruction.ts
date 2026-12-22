@@ -19,6 +19,7 @@ import {
   snapAndJoinWallCorners,
   validateBlueprintGeometry,
 } from './blueprintAnalyzer';
+import { computeAutoCalibration } from './blueprintCalibration';
 import { makeId } from './geometryMath';
 
 export interface AIScanPayload {
@@ -324,39 +325,6 @@ export function convertAIScanToAnalysis(
           { x: boundsPx.x, y: boundsPx.y + boundsPx.height },
         ];
 
-  // Derive metersPerPixel with strict priority:
-  // (1) explicit printed dimension lines -> (2) outer building width/depth -> (3) interior printed room dimensions
-  const dimSamples: number[] = [];
-  for (const d of dimensions) {
-    if (d.widthPx && d.widthPx > 40 && d.valueMeters > 0.8 && d.valueMeters < 80) {
-      dimSamples.push(d.valueMeters / d.widthPx);
-    }
-  }
-  const outerSamples: number[] = [];
-  if (scan.estimatedWidthM && scan.estimatedWidthM > 1.5 && boundsPx.width > 40) {
-    outerSamples.push(scan.estimatedWidthM / boundsPx.width);
-  }
-  if (scan.estimatedDepthM && scan.estimatedDepthM > 1.5 && boundsPx.height > 40) {
-    outerSamples.push(scan.estimatedDepthM / boundsPx.height);
-  }
-  const roomSamples: number[] = [];
-  for (const rm of rooms) {
-    if (rm.printedWidthM && rm.printedWidthM > 0.8 && rm.widthPx > 25) {
-      roomSamples.push(rm.printedWidthM / rm.widthPx);
-    }
-    if (rm.printedDepthM && rm.printedDepthM > 0.8 && rm.heightPx > 25) {
-      roomSamples.push(rm.printedDepthM / rm.heightPx);
-    }
-  }
-
-  const scaleSamples =
-    dimSamples.length > 0 ? dimSamples : outerSamples.length > 0 ? outerSamples : roomSamples;
-  const hasReliableScale = scaleSamples.length > 0 && scan.scaleConfidence >= 0.55;
-  const metersPerPixel =
-    scaleSamples.length > 0
-      ? Math.max(0.002, Math.min(0.25, median(scaleSamples)))
-      : 12 / Math.max(120, boundsPx.width);
-
   const uncertainItems: BlueprintUncertainItem[] = scan.uncertainItems.map((u) => ({
     id: makeId('bunc'),
     category: u.category,
@@ -369,31 +337,6 @@ export function convertAIScanToAnalysis(
     confirmed: false,
     dismissed: false,
   }));
-
-  // Surface low-confidence scale explicitly if not already mentioned
-  if (!hasReliableScale && !uncertainItems.some((u) => u.category === 'scale')) {
-    uncertainItems.unshift({
-      id: makeId('bunc_scale'),
-      category: 'scale',
-      title: language === 'ar' ? 'تأكيد مقياس الرسم' : 'Confirm drawing scale',
-      description:
-        scan.scaleNote ||
-        (language === 'ar'
-          ? 'لم يتم العثور على أبعاد رقمية واضحة بالكامل. يرجى تأكيد الأبعاد الخارجية أو معايرة المقياس بنقطتين.'
-          : 'Printed scale dimensions were not fully clear. Please calibrate with 2 points or confirm outer width.'),
-      suggestedAction: language === 'ar' ? 'استخدم أداة معايرة المقياس لتحديد جدار معروف' : 'Use Calibrate Scale on a known wall',
-      confidence: scan.scaleConfidence || 0.4,
-      confirmed: false,
-      dismissed: false,
-    });
-  }
-
-  const calibration: BlueprintScaleCalibration = {
-    calibrated: hasReliableScale,
-    metersPerPixel: Math.round(metersPerPixel * 10000) / 10000,
-    unit: scan.detectedUnit || 'm',
-    overrideAccepted: !hasReliableScale,
-  };
 
   const roomRelationships = deriveRoomRelationships(rooms, walls, openings);
 
@@ -419,6 +362,53 @@ export function convertAIScanToAnalysis(
     aiEstimatedBuildingWidthM: scan.estimatedWidthM,
     aiEstimatedBuildingDepthM: scan.estimatedDepthM,
   };
+
+  // Compute unified Auto-Calibration with outlier filtering, accuracy %, H/V distortion detection & anchor line
+  const calibration = computeAutoCalibration(
+    analysis,
+    scan.detectedUnit || 'm',
+    language,
+    scan.scaleConfidence,
+  );
+
+  // Surface low-confidence scale or distortion warnings explicitly so user confirms instead of guessing
+  if (!calibration.calibrated && !uncertainItems.some((u) => u.category === 'scale')) {
+    uncertainItems.unshift({
+      id: makeId('bunc_scale'),
+      category: 'scale',
+      title: language === 'ar' ? 'تأكيد مقياس الرسم' : 'Confirm drawing scale',
+      description:
+        scan.scaleNote ||
+        (language === 'ar'
+          ? 'لم يتم العثور على قياسات رقمية واضحة. يرجى تحديد نقطتين على المخطط وإدخال المسافة الحقيقية.'
+          : 'Clear printed dimensions were not found. Please pick two points and enter the real distance.'),
+      suggestedAction:
+        language === 'ar'
+          ? 'استخدم أداة المعايرة لتحديد نقطتين فقط على جدار معروف الطول'
+          : 'Use Calibrate Scale to place 2 points on a known wall',
+      confidence: scan.scaleConfidence || 0.4,
+      confirmed: false,
+      dismissed: false,
+    });
+  } else if (calibration.distortionWarning && !uncertainItems.some((u) => u.id === 'bunc_distortion')) {
+    uncertainItems.unshift({
+      id: 'bunc_distortion',
+      category: 'scale',
+      title: language === 'ar' ? 'تحذير تشوّه في نسب المخطط' : 'Aspect distortion warning',
+      description:
+        calibration.consistencyWarnings?.[0] ||
+        (language === 'ar'
+          ? `فرق النسبة بين الأفقي والرأسي: ${calibration.distortionPct}%`
+          : `Horizontal/vertical scale mismatch: ${calibration.distortionPct}%`),
+      suggestedAction:
+        language === 'ar'
+          ? 'تحقق من الأبعاد المطبوعة أو عدّل نقطتي المعايرة قبل التحويل إلى 3D'
+          : 'Verify printed dimensions or adjust the 2 calibration points before 3D conversion',
+      confidence: Math.max(0.3, Math.min(0.7, (calibration.accuracyPct ?? 60) / 100)),
+      confirmed: false,
+      dismissed: false,
+    });
+  }
 
   return { analysis, calibration };
 }

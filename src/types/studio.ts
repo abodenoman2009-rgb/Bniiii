@@ -530,6 +530,21 @@ export interface BlueprintValidationIssue {
   detail: string;
 }
 
+export type BlueprintCalibrationMode =
+  | 'auto_dimensions'
+  | 'auto_outer'
+  | 'auto_rooms'
+  | 'manual_two_point'
+  | 'approximate';
+
+export interface BlueprintVerifiedDimension {
+  label: string;
+  expectedM: number;
+  measuredM: number;
+  diffPct: number;
+  orientation: 'h' | 'v' | 'diag';
+}
+
 export interface BlueprintScaleCalibration {
   calibrated: boolean;
   metersPerPixel: number;
@@ -538,6 +553,16 @@ export interface BlueprintScaleCalibration {
   p2?: { x: number; y: number };
   realDistance?: number;
   overrideAccepted?: boolean;
+  mode?: BlueprintCalibrationMode;
+  accuracyPct?: number;
+  distortionPct?: number;
+  distortionWarning?: boolean;
+  horizontalMetersPerPixel?: number;
+  verticalMetersPerPixel?: number;
+  sampleCount?: number;
+  verifiedDimensions?: BlueprintVerifiedDimension[];
+  consistencyWarnings?: string[];
+  updatedAt?: string;
 }
 
 export interface BlueprintAnalysisResult {

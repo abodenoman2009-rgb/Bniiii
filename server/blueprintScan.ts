@@ -261,6 +261,18 @@ const BLUEPRINT_SCAN_SCHEMA = {
           printedWidthM: { type: 'number', description: 'Printed width in meters if visible, else 0' },
           printedDepthM: { type: 'number', description: 'Printed depth in meters if visible, else 0' },
           printedAreaM2: { type: 'number', description: 'Printed area in m2 if visible, else 0' },
+          polygon: {
+            type: 'array',
+            description: 'Optional room boundary vertices clockwise (0..1000) for L-shaped or irregular rooms',
+            items: {
+              type: 'object',
+              properties: {
+                x: { type: 'number' },
+                y: { type: 'number' },
+              },
+              required: ['x', 'y'],
+            },
+          },
           adjacentLabels: {
             type: 'array',
             items: { type: 'string' },
@@ -459,6 +471,13 @@ function sanitizeScanResult(raw: unknown): RawAIScanResult {
       const pw = Number(ro?.printedWidthM);
       const pd = Number(ro?.printedDepthM);
       const pa = Number(ro?.printedAreaM2);
+      const rmPolyRaw = Array.isArray(ro?.polygon) ? ro.polygon.slice(0, 32) : [];
+      const rmPoly = rmPolyRaw
+        .map((p) => {
+          const po = p as Record<string, unknown>;
+          return { x: clampCoord(po?.x), y: clampCoord(po?.y) };
+        })
+        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
       return {
         label: safeStr(ro?.label, 64) || 'Room',
         kind,
@@ -466,6 +485,7 @@ function sanitizeScanResult(raw: unknown): RawAIScanResult {
         y: clampCoord(ro?.y),
         width: Math.max(15, clampPos(ro?.width, 1000)),
         height: Math.max(15, clampPos(ro?.height, 1000)),
+        polygon: rmPoly.length >= 3 ? rmPoly : undefined,
         printedWidthM: Number.isFinite(pw) && pw > 0.3 && pw < 100 ? Math.round(pw * 100) / 100 : undefined,
         printedDepthM: Number.isFinite(pd) && pd > 0.3 && pd < 100 ? Math.round(pd * 100) / 100 : undefined,
         printedAreaM2: Number.isFinite(pa) && pa > 0.5 && pa < 5000 ? Math.round(pa * 100) / 100 : undefined,
@@ -590,17 +610,60 @@ function sanitizeScanResult(raw: unknown): RawAIScanResult {
 }
 
 let cachedClient: GoogleGenAI | null = null;
+let cachedApiKey = '';
+
+export function isGeminiVisionConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) return null;
-  if (!cachedClient) {
+  if (!apiKey) {
+    cachedClient = null;
+    cachedApiKey = '';
+    return null;
+  }
+  if (!cachedClient || cachedApiKey !== apiKey) {
     cachedClient = new GoogleGenAI({
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
+    cachedApiKey = apiKey;
   }
   return cachedClient;
+}
+
+function extractInteractionText(interaction: unknown): string {
+  const obj = interaction as {
+    output_text?: string;
+    steps?: Array<{
+      type?: string;
+      content?: Array<{ type?: string; text?: string }>;
+    }>;
+  };
+  if (typeof obj?.output_text === 'string' && obj.output_text.trim()) {
+    return obj.output_text.trim();
+  }
+  if (Array.isArray(obj?.steps)) {
+    const chunks: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') {
+            chunks.push(block.text);
+          }
+        }
+      }
+    }
+    return chunks.join('\n').trim();
+  }
+  return '';
+}
+
+function makeTypedError(code: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(code) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
 }
 
 export async function runGeminiBlueprintScan(params: {
@@ -637,7 +700,7 @@ Rules:
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const interaction = await ai.interactions.create({
+      const requestPromise = ai.interactions.create({
         model: 'gemini-helium',
         system_instruction: systemInstruction,
         input: [
@@ -662,9 +725,16 @@ Rules:
         store: false,
       });
 
-      const rawText = interaction.output_text?.trim();
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        const timer = setTimeout(() => reject(makeTypedError('SCAN_TIMEOUT', 504)), 90_000);
+        requestPromise.finally(() => clearTimeout(timer)).catch(() => undefined);
+      });
+
+      const interaction = await Promise.race([requestPromise, timeoutPromise]);
+
+      const rawText = extractInteractionText(interaction);
       if (!rawText) {
-        throw new Error('EMPTY_MODEL_OUTPUT');
+        throw makeTypedError('EMPTY_MODEL_OUTPUT', 502);
       }
 
       // Safely strip optional markdown fences if any
@@ -673,20 +743,34 @@ Rules:
         .replace(/\s*```$/i, '')
         .trim();
 
-      const parsed = JSON.parse(cleaned);
-      return sanitizeScanResult(parsed);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch {
+        throw makeTypedError('INVALID_MODEL_JSON', 502);
+      }
+
+      const sanitized = sanitizeScanResult(parsed);
+      if (sanitized.walls.length === 0 && sanitized.rooms.length === 0) {
+        throw makeTypedError('EMPTY_BLUEPRINT_GEOMETRY', 422);
+      }
+      return sanitized;
     } catch (err) {
       lastError = err;
       const msg = String((err as Error)?.message || err);
-      // Do not retry auth/quota/invalid-argument errors
+      // Do not retry auth/quota/invalid-argument/empty-geometry errors
       if (
         msg.includes('403') ||
         msg.includes('400') ||
         msg.includes('401') ||
+        msg.includes('404') ||
         msg.includes('429') ||
         msg.includes('API_KEY_INVALID') ||
         msg.includes('PERMISSION_DENIED') ||
-        msg.includes('RESOURCE_EXHAUSTED')
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.includes('NOT_FOUND') ||
+        msg === 'EMPTY_BLUEPRINT_GEOMETRY' ||
+        msg === 'SCAN_TIMEOUT'
       ) {
         break;
       }
