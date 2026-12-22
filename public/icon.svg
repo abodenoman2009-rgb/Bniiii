@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="96" fill="#0F172A"/>
+  <!-- Architectural grid lines -->
+  <path d="M96 368H416M144 128V392M368 128V392" stroke="#1E293B" stroke-width="6" stroke-linecap="round"/>
+  <!-- Isometric 3D Building Icon -->
+  <polygon points="256,104 388,176 256,248 124,176" fill="#3B82F6"/>
+  <polygon points="124,176 256,248 256,392 124,320" fill="#1D4ED8"/>
+  <polygon points="388,176 256,248 256,392 388,320" fill="#60A5FA"/>
+  <!-- Windows & structural accents -->
+  <polygon points="154,224 188,242 188,284 154,266" fill="#DBEAFE"/>
+  <polygon points="204,251 236,269 236,311 204,293" fill="#DBEAFE"/>
+  <polygon points="278,269 314,249 314,291 278,311" fill="#0F172A"/>
+  <polygon points="330,240 362,222 362,264 330,282" fill="#0F172A"/>
+  <!-- Roofline highlight -->
+  <polyline points="124,176 256,248 388,176" stroke="#EFF6FF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="256" y1="248" x2="256" y2="392" stroke="#EFF6FF" stroke-width="6" stroke-linecap="round"/>
+</svg>

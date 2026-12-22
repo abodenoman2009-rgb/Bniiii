@@ -1,0 +1,6 @@
+{
+  "name": "3D BUILDING STUDIO",
+  "description": "A beginner-friendly and professional 3D architectural & structural construction studio with real editable 3D components, ready-made templates, synchronized 2D/3D views, quantity estimation, Arabic/English RTL support, and offline PWA capability.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
